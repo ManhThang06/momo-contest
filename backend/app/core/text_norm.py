@@ -22,3 +22,21 @@ def strip_honorific(n: str) -> str:
         if n.startswith(h) and len(n) > len(h):
             return n[len(h):].strip()
     return n
+
+
+# SafePay Enterprise additions — zero-width sanitization & safe account masking
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+
+
+def strip_zero_width(s: str) -> str:
+    if not s:
+        return ""
+    return _ZERO_WIDTH_RE.sub("", s)
+
+
+def mask_account_display(account_number: str) -> str:
+    """Keep last 4 digits visible for safe UI/tool reference."""
+    digits = re.sub(r"\s+", "", account_number or "")
+    if len(digits) <= 4:
+        return "*" * len(digits)
+    return f"{'*' * (len(digits) - 4)}{digits[-4:]}"

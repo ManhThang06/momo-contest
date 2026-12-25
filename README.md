@@ -1,69 +1,50 @@
-# SafePay Agent
+# SafePay Enterprise v1.0 (Kế thừa từ SafePay v0.2.1 — `momo-contest`)
 
-Trợ lý ví giả lập cho MoMo Contest. Frontend Next.js kết nối FastAPI và SQLite. Luồng demo mặc định chạy cục bộ, sử dụng duy nhất dữ liệu giả lập. Tài khoản demo là `u_demo` và PIN xác nhận là `123456`.
+**Nền tảng Trợ lý Tài chính, Quản trị Chi tiêu & Phòng thủ Giao dịch Chủ quyền cho Doanh nghiệp** — *VNPT AI Hackathon (Track 1: The Dreamer)*, được **nâng cấp trực tiếp từ nền mã nguồn [ManhThang06/momo-contest](https://github.com/ManhThang06/momo-contest)** theo [SPEC_VNPT_HACKATHON.md](SPEC_VNPT_HACKATHON.md).
 
-## Chạy sản phẩm
+> **Trạng thái phạm vi:** Toàn bộ phần **Web** (DB, API, Zero-PII Privacy Proxy, 6 tầng Hard Guardrails, Protocol Sandboxes `VNPT Invoice XML / VNPT-CA / VNPT eKYC`, Frontend Next.js 16.4.6 + Tailwind CSS 4.3.3 theo nhận diện VNPT, 5 kịch bản demo 1 chạm, test tự động) đã hoàn tất.  
+> Toàn bộ phần **AI/ML kế thừa** (`ml/gatekeeper/`, `backend/app/orchestrator/`, `qa/`) được **giữ nguyên 100%** để TV1 tiếp tục tích hợp `VNPT LLM`, `SmartReader`, `SmartVoice`, `Gatekeeper ONNX` — xem [backend/app/enterprise/README_AI_INTEGRATION.md](backend/app/enterprise/README_AI_INTEGRATION.md).
 
-### Docker Compose
+## 1. Chạy nhanh cục bộ (Local Dev)
 
-Cần Docker với Compose v2. Từ thư mục gốc:
+Có thể dùng `start.bat` sẵn có từ `momo-contest` hoặc chạy 2 terminal:
+
+```bash
+# Terminal 1 — Backend FastAPI (kế thừa app.wallet.api:app)
+cd backend
+pip install -r requirements.txt   # bản web nhẹ không cần cài torch/onnxruntime ngay
+uvicorn app.wallet.api:app --reload --port 8000
+
+# Terminal 2 — Frontend Next.js 16.4.6 (Turbopack)
+cd frontend
+npm install
+npm run dev
+```
+
+Mở `http://localhost:3000`. Next.js proxy `/api/*` và `/health` sang `http://127.0.0.1:8000`.
+
+## 2. Chạy bằng Docker Compose
 
 ```bash
 docker compose up --build
 ```
 
-Mở http://localhost:3000. API ở http://localhost:8000/docs.
-Trạng thái http://127.0.0.1:8000/api/wallet/state?user_id=u_demo.
-Cấu hình Compose mở cổng loopback và dùng một cơ sở dữ liệu ví giả lập.
-
-### Chạy trực tiếp
-
-Dùng Node.js 24 và Python 3.12. Mở hai terminal trong repo. Trên Windows có thể dùng WSL hoặc kích hoạt môi trường ảo rồi chạy từng lệnh.
+## 3. Kiểm thử tự động
 
 ```bash
+# Backend (legacy + enterprise)
 cd backend
-python -m venv .venv
-source .venv/bin/activate hoặc .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m uvicorn app.wallet.api:app --host 127.0.0.1 --port 8000
+pytest tests/test_schema_constraints.py tests/test_openapi_contract.py tests/test_wallet_guardrails.py tests/test_enterprise_privacy_guardrails.py tests/test_enterprise_api_scenarios.py tests/test_enterprise_idempotency_audit.py -v
+
+# Frontend production build
+cd frontend && npm run build
 ```
 
-```bash
-cd frontend
-npm ci
-npm run dev
-```
+## 4. Thông tin Demo mặc định
+- **Doanh nghiệp mẫu:** Công ty TNHH Công nghệ Việt Nam Demo (`MST: 0108999888`, quỹ `5.000.000.000 đ`)
+- **3 Vai trò (1-Click Persona Switcher trên Topbar):** `Nhân viên` (Nguyễn Minh Anh) ↔ `Kế toán` (Trần Quốc Bảo) ↔ `CFO` (Lê Hoàng Nam)
+- **Mã PIN CFO demo:** `123456` (băm Argon2)
+- **5 Kịch bản Demo 1 chạm:** nhấn nút **Kịch bản Demo** (`KB1..KB5`).
+- **Khôi phục cả ví cũ & dữ liệu doanh nghiệp:** nút **Reset** (`~65 ms`).
 
-Nếu dùng API từ xa, cấu hình `NEXT_PUBLIC_API_BASE_URL` trước khi build frontend và `SAFEPAY_CORS_ORIGINS` với origin HTTPS của UI. Ví mặc định dùng chung một tài khoản; khi dùng cho nhiều người, chạy các instance tách biệt hoặc tích hợp tài khoản theo phiên.
-
-Muốn bật Gemini cho luồng hội thoại mở rộng, đặt `GEMINI_API_KEY` ở môi trường backend và `SAFEPAY_ORCHESTRATOR_MODE=llm`. Có thể đặt `GEMINI_MODEL` để dùng model mà project được cấp quyền. Mẫu cấu hình ở `backend/.env.example` và `frontend/.env.example`.
-
-## Ba kịch bản demo
-
-1. **Chuyển tiền theo biệt danh.** Bấm **Reset Demo**, gửi **Chuyển 500k cho thằng Nam**. Xác nhận bằng PIN demo. Số dư còn 9.500.000 ₫.
-2. **Chia hóa đơn.** Reset, đính kèm `qa/receipts/ocr-006.png`. Gửi **Chia hóa đơn cho 4 người rồi chuyển cho thằng Nam**. OCR local đọc 400.000 ₫ và tạo bản nháp 100.000 ₫. Số dư chỉ đổi sau khi xác nhận. Cú pháp này hoạt động ở chế độ deterministic.
-3. **Danh sách chặn.** Gửi **Chuyển 50k tới STK 0000000001 MB**. Đây là tài khoản giả lập có trong seed blacklist. Hệ thống chặn và giữ nguyên số dư.
-
-**Lưu người nhận:** Gửi lệnh có biệt danh và số tài khoản thử, ví dụ “Chuyển 120k cho Bạn QA STK 9007778899 MB”. Bật tùy chọn lưu trong hộp PIN. Sau PIN hợp lệ, API trả lại biệt danh đã lưu.
-
-## Đánh giá và QA
-
-Cài dependencies backend trước, rồi chạy từ thư mục gốc:
-
-```bash
-python -m pytest backend/tests
-python -m ml.gatekeeper.dedup_check --train ml/data/t08/train.jsonl --val ml/data/t08/val.jsonl --redteam qa/test_redteam.jsonl
-python qa/evaluate.py --mode rule-only
-python qa/evaluate.py --mode gemini-zero-shot --model gemini-3.6-flash
-```
-
-Lệnh Gemini cần biến môi trường `GEMINI_API_KEY`. Bộ ca chỉ dùng ví và danh tính giả lập. File CSV và JSON được ghi vào `qa/results`; xem [phương pháp và phạm vi đo](qa/README.md).
-
-## Mã nguồn và kết quả
-
-- `frontend/` chứa Chat UI, trình tải ảnh, thẻ giao dịch và modal PIN.
-- `backend/` chứa API, orchestrator, SQLite, bộ luật bảo vệ và OCR local RapidOCR.
-- `ml/` chứa scripts tokenizer, sinh dữ liệu, tokenizer đã train và bộ T08 của nhóm. Commit cơ sở chưa chứa script train/export ONNX của mô hình Gatekeeper.
-- `qa/` chứa 192 tình huống độc lập, ảnh mẫu, baseline và báo cáo.
-
-Dự án sử dụng Next.js, React, Tailwind, FastAPI, SQLite, Argon2, LangGraph, Gemini SDK, RapidOCR, ONNX Runtime, Pillow và SentencePiece. Gemini được thiết kế cho lập kế hoạch hội thoại tùy cấu hình. Phần mã tích hợp, tài liệu bàn giao và dữ liệu QA của đợt này có hỗ trợ từ ChatGPT/Codex.
+Chi tiết ma trận kế thừa, danh sách file thay đổi/thêm mới, ngôn ngữ thiết kế VNPT và hướng dẫn bàn giao TV1 nằm tại [TONG_HOP.md](TONG_HOP.md).

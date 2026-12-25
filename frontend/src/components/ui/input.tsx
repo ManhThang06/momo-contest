@@ -7,7 +7,7 @@ const Input = React.forwardRef<HTMLInputElement, React.ComponentProps<"input">>(
       <input
         type={type}
         className={cn(
-          "flex h-10 w-full rounded-2xl border border-white/[0.09] bg-white/[0.04] px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-400 transition-colors hover:border-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D82D8B]/40 focus-visible:border-[#D82D8B]/65 disabled:cursor-not-allowed disabled:opacity-50",
+          "flex h-9 w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vnpt-blue/40 focus-visible:border-vnpt-blue disabled:cursor-not-allowed disabled:opacity-50",
           className
         )}
         ref={ref}

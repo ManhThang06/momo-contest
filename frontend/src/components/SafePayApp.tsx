@@ -1,972 +1,210 @@
 "use client";
 
 import * as React from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { Activity, Briefcase, ClipboardCheck, Cpu, Lock, Moon, RotateCcw, Search, ShieldCheck, Sparkles, Sun, UserCircle2 } from "lucide-react";
 import { toast } from "sonner";
-import { AgentChat } from "@/components/AgentChat";
-import { AuthPinModal } from "@/components/AuthPinModal";
-import { formatVnd } from "@/components/PaymentConfirmCard";
-import { RightVaultPanel } from "@/components/RightVaultPanel";
-import { SidebarDock } from "@/components/SidebarDock";
-import { AccountModal } from "@/components/AccountModal";
-import {
-  ContactsView,
-  SecurityShieldView,
-  TransactionsView,
-  WalletsView,
-} from "@/components/WorkspaceViews";
-import {
-  cancelDraftTransaction,
-  getBackendHealth,
-  getWalletState,
-  resetDemoAccount,
-  sendChatMessage,
-  type ChatApiResponse,
-  type ClarifyOption,
-  type ConfirmApiResponse,
-  type ContactView,
-  type DraftObject,
-  type WalletStateResponse,
-} from "@/services/demoService";
-import {
-  cancelSandboxDraft,
-  confirmSandboxDraft,
-  getSandboxWalletState,
-  resetSandboxDemo,
-  sendSandboxChatMessage,
-} from "@/services/localSandbox";
-import type {
-  ActiveTab,
-  ChatItem,
-  ChatSession,
-  ShieldAuraState,
-  WalletSourceId,
-} from "@/types/chat";
+import { ApproverView } from "@/components/ApproverView";
+import { AuditCenterView } from "@/components/AuditCenterView";
+import { CheckerView } from "@/components/CheckerView";
+import { DocumentXRayDrawer } from "@/components/DocumentXRayDrawer";
+import { LivePrivacyDrawer } from "@/components/LivePrivacyDrawer";
+import { OmnibarModal } from "@/components/OmnibarModal";
+import { RequesterView } from "@/components/RequesterView";
+import { SafePayLogo } from "@/components/SafePayLogo";
+import { ScenarioLauncherModal } from "@/components/ScenarioLauncherModal";
+import { Badge } from "@/components/ui/badge";
+import { adapterStatusMeta, roleLabel } from "@/lib/format";
+import { enterpriseApi } from "@/services/demoService";
+import type { CopilotResponse, DemoScenario, Role, WorkspaceState } from "@/types/enterprise";
 
-const MAX_RECEIPT_BYTES = 5 * 1024 * 1024;
-const STORAGE_SESSIONS_KEY = "safepay_chat_sessions_v1";
-const STORAGE_ACTIVE_KEY = "safepay_active_session_v1";
-const STORAGE_REDUCED_EFFECTS_KEY = "safepay.reducedEffects.v1";
+type NavSection = "WORKSPACE" | "AUDIT" | "INTEGRATIONS";
 
-const DEFAULT_SESSION: ChatSession = {
-  id: "session-default",
-  title: "Cuộc trò chuyện mới",
-  createdAt: "",
-  updatedAt: "",
-  items: [],
-  clarifyId: null,
-  lastAura: "idle",
+const ADAPTER_LABELS: Record<string, string> = {
+  vnpt_llm: "VNPT LLM / GenAI Platform (kế thừa llm_client.py)",
+  smartreader: "VNPT SmartReader OCR (kế thừa ocr.py / RapidOCR)",
+  smartvoice: "VNPT SmartVoice (STT)",
+  ekyc: "VNPT eKYC (TT 50/2024/TT-NHNN)",
+  vnpt_ca: "VNPT-CA (Ký số lô chi)",
+  vnpt_invoice_xml: "VNPT Invoice XML Parser",
+  gatekeeper: "Gatekeeper ONNX (kế thừa ml/gatekeeper)",
 };
 
-function readReceipt(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
-    reader.onerror = () => reject(new Error("Không đọc được ảnh hóa đơn."));
-    reader.readAsDataURL(file);
-  });
-}
-
-function makeSessionTitle(text: string): string {
-  const clean = text.trim();
-  return clean.length > 34 ? `${clean.slice(0, 34)}…` : clean;
-}
-
 export function SafePayApp() {
-  const [sessions, setSessions] = React.useState<ChatSession[]>([DEFAULT_SESSION]);
-  const [activeSessionId, setActiveSessionId] = React.useState<string>("session-default");
-  const [storageHydrated, setStorageHydrated] = React.useState(false);
+  const [role, setRole] = React.useState<Role>("REQUESTER");
+  const [section, setSection] = React.useState<NavSection>("WORKSPACE");
+  const [state, setState] = React.useState<WorkspaceState | null>(null);
+  const [scenarios, setScenarios] = React.useState<DemoScenario[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [xrayReqId, setXrayReqId] = React.useState<string | null>(null);
+  const [focusBatchId, setFocusBatchId] = React.useState<string | null>(null);
+  const [privacyOpen, setPrivacyOpen] = React.useState(false);
+  const [privacyTraceId, setPrivacyTraceId] = React.useState<string | null>(null);
+  const [omnibarOpen, setOmnibarOpen] = React.useState(false);
+  const [omnibarResult, setOmnibarResult] = React.useState<CopilotResponse | null>(null);
+  const [scenariosOpen, setScenariosOpen] = React.useState(false);
+  const [runningScenario, setRunningScenario] = React.useState<string | null>(null);
+  const [resetting, setResetting] = React.useState(false);
+  const [dark, setDark] = React.useState(false);
 
-  const [activeTab, setActiveTab] = React.useState<ActiveTab>("chat");
-  const [activeWallet, setActiveWallet] = React.useState<WalletSourceId>("momo");
-  const [auraState, setAuraState] = React.useState<ShieldAuraState>("idle");
-  const [shieldBoost, setShieldBoost] = React.useState(false);
+  const refresh = React.useCallback(async (target?: Role) => {
+    setState(await enterpriseApi.getWorkspaceState(target || role));
+  }, [role]);
 
-  const [composerPreset, setComposerPreset] = React.useState({
-    key: 0,
-    text: "",
-  });
-  const [reducedEffects, setReducedEffects] = React.useState(true);
-  const [receipt, setReceipt] = React.useState<File | null>(null);
-
-  const [walletState, setWalletState] = React.useState<WalletStateResponse | null>(null);
-  const [isLoadingBalance, setIsLoadingBalance] = React.useState(true);
-  const [backendReachable, setBackendReachable] = React.useState<boolean | null>(null);
-  const [gatekeeperLoaded, setGatekeeperLoaded] = React.useState(false);
-  const [lastGatekeeperLatencyMs, setLastGatekeeperLatencyMs] = React.useState<number | null>(null);
-  const [isDemoOfflineMode, setIsDemoOfflineMode] = React.useState(false);
-
-  const [isSending, setIsSending] = React.useState(false);
-  const [isResetting, setIsResetting] = React.useState(false);
-  const [cancellingTxId, setCancellingTxId] = React.useState<string | null>(null);
-  const [activeDraft, setActiveDraft] = React.useState<DraftObject | null>(null);
-  const [pinModalOpen, setPinModalOpen] = React.useState(false);
-  const [accountModalOpen, setAccountModalOpen] = React.useState(false);
-  const [mobileSidebarOpen, setMobileSidebarOpen] = React.useState(false);
-  const [showRightVault, setShowRightVault] = React.useState(true);
-  const [mobileVaultOpen, setMobileVaultOpen] = React.useState(false);
-
-  const operation = React.useRef(false);
-  const pending = React.useRef<{
-    message: string;
-    file?: File;
-    option?: ClarifyOption;
-    clarifyId: string | null;
-    intentId: string;
-  } | null>(null);
-
-  const activeSession = React.useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? DEFAULT_SESSION,
-    [sessions, activeSessionId]
-  );
-
-  const isBusy =
-    isSending ||
-    isResetting ||
-    cancellingTxId !== null ||
-    pinModalOpen ||
-    isLoadingBalance;
-
-  // Hydrate persisted chat history on client asynchronously to avoid cascading renders
   React.useEffect(() => {
-    let active = true;
-    Promise.resolve().then(() => {
-      if (!active) return;
-      try {
-        const rawReducedEffects = window.localStorage.getItem(
-          STORAGE_REDUCED_EFFECTS_KEY
-        );
-        if (rawReducedEffects !== null) {
-          setReducedEffects(rawReducedEffects === "true");
-        }
-        const rawSessions = window.localStorage.getItem(STORAGE_SESSIONS_KEY);
-        const rawActive = window.localStorage.getItem(STORAGE_ACTIVE_KEY);
-        if (rawSessions) {
-          const parsed = JSON.parse(rawSessions) as ChatSession[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            let migratedDefaultId: string | null = null;
-            const normalized: ChatSession[] = parsed.map((session) => {
-              const needsUniqueId =
-                session.id === "session-default" && session.items.length === 0;
-              const nextId = needsUniqueId
-                ? (migratedDefaultId = `chat-${crypto.randomUUID()}`)
-                : session.id;
-              return {
-                ...session,
-                id: nextId,
-                items: session.items.map((item, idx) => {
-                  if (item.kind !== "user" || item.deliveryStatus !== "sending") {
-                    return item;
-                  }
-                  const hasReplyAfter = session.items
-                    .slice(idx + 1)
-                    .some((next) => next.kind !== "user");
-                  return {
-                    ...item,
-                    deliveryStatus: hasReplyAfter ? "sent" : "failed",
-                  };
-                }),
-              };
-            });
-            setSessions(normalized);
-            if (rawActive === "session-default" && migratedDefaultId) {
-              setActiveSessionId(migratedDefaultId);
-            } else if (rawActive && normalized.some((s) => s.id === rawActive)) {
-              setActiveSessionId(rawActive);
-            } else {
-              setActiveSessionId(normalized[0].id);
-            }
-          }
-        } else {
-          const nowIso = new Date().toISOString();
-          const freshId = `chat-${crypto.randomUUID()}`;
-          setSessions([
-            {
-              ...DEFAULT_SESSION,
-              id: freshId,
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            },
-          ]);
-          setActiveSessionId(freshId);
-        }
-      } catch {
-        // Ignore storage parsing errors
-      } finally {
-        setStorageHydrated(true);
-      }
-    });
-    return () => {
-      active = false;
-    };
+    Promise.all([enterpriseApi.getWorkspaceState("REQUESTER"), enterpriseApi.getScenarios()])
+      .then(([ws, sc]) => { setState(ws); setScenarios(sc.scenarios); })
+      .catch(() => toast.error("Không kết nối được backend FastAPI (cổng 8000)."))
+      .finally(() => setLoading(false));
   }, []);
 
   React.useEffect(() => {
-    if (!storageHydrated) return;
-    try {
-      window.localStorage.setItem(STORAGE_SESSIONS_KEY, JSON.stringify(sessions));
-      window.localStorage.setItem(STORAGE_ACTIVE_KEY, activeSessionId);
-    } catch {
-      // Ignore quota errors
-    }
-  }, [sessions, activeSessionId, storageHydrated]);
-
-  const loadWalletAndHealth = React.useCallback(async (offlineMode: boolean) => {
-    if (offlineMode) {
-      setWalletState(getSandboxWalletState());
-      setBackendReachable(false);
-      setGatekeeperLoaded(true);
-      setIsLoadingBalance(false);
-      return;
-    }
-
-    try {
-      const [stateData, healthData] = await Promise.all([
-        getWalletState(),
-        getBackendHealth().catch(() => null),
-      ]);
-      setWalletState(stateData);
-      setBackendReachable(true);
-      setGatekeeperLoaded(Boolean(healthData?.gatekeeper_loaded));
-    } catch {
-      setBackendReachable(false);
-      toast.error("Không tải được số dư ví demo.");
-    } finally {
-      setIsLoadingBalance(false);
-    }
-  }, []);
-
-  React.useEffect(() => {
-    let active = true;
-    Promise.resolve().then(() => {
-      if (active) {
-        void loadWalletAndHealth(isDemoOfflineMode);
-      }
-    });
-    return () => {
-      active = false;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setOmnibarOpen((v) => !v); }
     };
-  }, [isDemoOfflineMode, loadWalletAndHealth]);
-
-  const updateSession = React.useCallback(
-    (sessionId: string, updater: (prev: ChatSession) => ChatSession) => {
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? updater(s) : s))
-      );
-    },
-    []
-  );
-
-  const handleNewChat = () => {
-    if (isSending) return;
-    const nowIso = new Date().toISOString();
-    const newId = `chat-${crypto.randomUUID()}`;
-    const newSession: ChatSession = {
-      id: newId,
-      title: "Cuộc trò chuyện mới",
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      items: [],
-      clarifyId: null,
-      lastAura: "idle",
-    };
-    setSessions((prev) => [newSession, ...prev]);
-    setActiveSessionId(newId);
-    setAuraState("idle");
-    setComposerPreset((prev) => ({ key: prev.key + 1, text: "" }));
-    setReceipt(null);
-    pending.current = null;
-  };
-
-  const handleSelectSession = (sessionId: string) => {
-    setActiveSessionId(sessionId);
-    const target = sessions.find((s) => s.id === sessionId);
-    setAuraState(target?.lastAura ?? "idle");
-  };
-
-  const handleDeleteSession = (sessionId: string) => {
-    setSessions((prev) => {
-      const remaining = prev.filter((s) => s.id !== sessionId);
-      if (remaining.length === 0) {
-        const nowIso = new Date().toISOString();
-        const fresh: ChatSession = {
-          id: `chat-${crypto.randomUUID()}`,
-          title: "Cuộc trò chuyện mới",
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          items: [],
-          clarifyId: null,
-          lastAura: "idle",
-        };
-        setActiveSessionId(fresh.id);
-        setAuraState("idle");
-        return [fresh];
-      }
-      if (sessionId === activeSessionId) {
-        setActiveSessionId(remaining[0].id);
-        setAuraState(remaining[0].lastAura);
-      }
-      return remaining;
-    });
-  };
-
-  const handleSend = async (
-    rawText: string,
-    file?: File,
-    option?: ClarifyOption,
-    retryIntentId?: string
-  ) => {
-    const message = rawText.trim();
-    if (!message || isBusy || operation.current) return;
-    if (option && !activeSession.clarifyId) return;
-
-    const targetSessionId = activeSession.id;
-    const currentClarifyId = activeSession.clarifyId;
-
-    operation.current = true;
-    setIsSending(true);
-    setAuraState("scanning");
-
-    const attempt = pending.current;
-    const intentId =
-      retryIntentId ??
-      (attempt &&
-      attempt.message === message &&
-      attempt.file === file &&
-      attempt.option === option &&
-      attempt.clarifyId === currentClarifyId
-        ? attempt.intentId
-        : crypto.randomUUID());
-
-    const effectiveFile =
-      file ?? (retryIntentId && attempt?.intentId === retryIntentId ? attempt.file : undefined);
-    const effectiveOption =
-      option ?? (retryIntentId && attempt?.intentId === retryIntentId ? attempt.option : undefined);
-    const effectiveClarifyId =
-      retryIntentId && attempt?.intentId === retryIntentId
-        ? attempt.clarifyId
-        : currentClarifyId;
-
-    pending.current = {
-      message,
-      file: effectiveFile,
-      option: effectiveOption,
-      clarifyId: effectiveClarifyId,
-      intentId,
-    };
-
-    const sentAtIso = new Date().toISOString();
-    const userItemId = `user-${intentId}`;
-
-    // Clear input immediately and render user bubble optimistically on Enter/click
-    if (!option && !retryIntentId) {
-      setComposerPreset((prev) => ({ key: prev.key + 1, text: "" }));
-    }
-    if (file) setReceipt(null);
-
-    updateSession(targetSessionId, (prev) => {
-      const hasExistingUser = prev.items.some((item) => item.id === userItemId);
-      const nextItems: ChatItem[] = hasExistingUser
-        ? prev.items.map((item) =>
-            item.id === userItemId && item.kind === "user"
-              ? { ...item, deliveryStatus: "sending", timestamp: sentAtIso }
-              : item
-          )
-        : [
-            ...prev.items,
-            {
-              id: userItemId,
-              kind: "user",
-              text: message,
-              receiptName: effectiveFile?.name ?? null,
-              timestamp: sentAtIso,
-              deliveryStatus: "sending",
-            },
-          ];
-
-      const isFirstTurn = prev.items.length === 0;
-      return {
-        ...prev,
-        title: isFirstTurn ? makeSessionTitle(message) : prev.title,
-        createdAt: prev.createdAt || sentAtIso,
-        updatedAt: sentAtIso,
-        items: nextItems,
-      };
-    });
-
-    try {
-      const imageBase64 = effectiveFile
-        ? await readReceipt(effectiveFile)
-        : undefined;
-      const chatArgs = {
-        imageBase64,
-        conversationId: targetSessionId,
-        clarifyChoice:
-          effectiveOption && effectiveClarifyId
-            ? {
-                ref_intent_id: effectiveClarifyId,
-                contact_id: effectiveOption.contact_id ?? undefined,
-                amount: effectiveOption.amount ?? undefined,
-              }
-            : undefined,
-      };
-
-      const res: ChatApiResponse = isDemoOfflineMode
-        ? await sendSandboxChatMessage(message, intentId, chatArgs)
-        : await sendChatMessage(message, intentId, chatArgs);
-
-      if (!isDemoOfflineMode && typeof res.gatekeeper_latency_ms === "number") {
-        setLastGatekeeperLatencyMs(res.gatekeeper_latency_ms);
-      }
-
-      pending.current = null;
-      const nowIso = new Date().toISOString();
-
-      let nextAura: ShieldAuraState = "idle";
-      if (res.decision === "BLOCK_ANOMALY") {
-        nextAura = "alert";
-      } else if (
-        res.decision === "PASS_AUTO" ||
-        res.draft?.status === "COMPLETED"
-      ) {
-        nextAura = "verified";
-      }
-
-      updateSession(targetSessionId, (prev) => {
-        const hasExistingUser = prev.items.some((item) => item.id === userItemId);
-        const baseItems: ChatItem[] = hasExistingUser
-          ? prev.items.map((item) =>
-              item.id === userItemId && item.kind === "user"
-                ? { ...item, deliveryStatus: "sent" }
-                : item
-            )
-          : [
-              ...prev.items,
-              {
-                id: userItemId,
-                kind: "user",
-                text: message,
-                receiptName: effectiveFile?.name ?? null,
-                timestamp: nowIso,
-                deliveryStatus: "sent",
-              },
-            ];
-
-        const nextItems: ChatItem[] = [...baseItems];
-
-        if (res.draft) {
-          nextItems.push({
-            id: intentId,
-            kind: "draft",
-            draft: res.draft,
-            decision: res.decision,
-            riskScore: res.risk_score,
-            xaiReasons: res.xai_reasons ?? [],
-            gatekeeperLatencyMs: res.gatekeeper_latency_ms ?? null,
-            walletSource: activeWallet,
-            timestamp: nowIso,
-          });
-        } else if (res.decision === "CLARIFY") {
-          nextItems.push({
-            id: intentId,
-            kind: "notice",
-            decision: "CLARIFY",
-            riskScore: res.risk_score,
-            xaiReasons: res.xai_reasons ?? [],
-            gatekeeperLatencyMs: res.gatekeeper_latency_ms ?? null,
-            text:
-              res.reply_text?.trim() ||
-              (res.clarify_options?.kind === "CONTACT"
-                ? "Tìm thấy nhiều người nhận trùng tên. Vui lòng chọn đúng người nhận bên dưới:"
-                : res.clarify_options?.kind === "CURRENCY_UNIT"
-                  ? "Số tiền chưa rõ đơn vị. Vui lòng xác nhận chính xác số tiền:"
-                  : "Cần làm rõ thông tin giao dịch. Hãy nhập thêm chi tiết."),
-            options: res.clarify_options?.options,
-            timestamp: nowIso,
-          });
-        } else if (res.decision === "BLOCK_ANOMALY") {
-          nextItems.push({
-            id: intentId,
-            kind: "notice",
-            decision: "BLOCK_ANOMALY",
-            riskScore: res.risk_score,
-            xaiReasons: res.xai_reasons ?? [],
-            gatekeeperLatencyMs: res.gatekeeper_latency_ms ?? null,
-            text:
-              res.reply_text ||
-              "Lá chắn AI đã chặn giao dịch này do phát hiện dấu hiệu rủi ro cao.",
-            timestamp: nowIso,
-          });
-        } else if (res.reply_text) {
-          nextItems.push({
-            id: intentId,
-            kind: "notice",
-            decision: res.decision,
-            riskScore: res.risk_score,
-            xaiReasons: res.xai_reasons ?? [],
-            gatekeeperLatencyMs: res.gatekeeper_latency_ms ?? null,
-            text: res.reply_text,
-            timestamp: nowIso,
-          });
-        }
-
-        return {
-          ...prev,
-          updatedAt: nowIso,
-          items: nextItems,
-          clarifyId: res.clarify_options?.options.length ? intentId : null,
-          lastAura: nextAura,
-        };
-      });
-
-      setAuraState(nextAura);
-      if (res.new_balance != null) {
-        setWalletState((prev) =>
-          prev ? { ...prev, balance: res.new_balance! } : prev
-        );
-      }
-
-      if (res.decision === "PASS_AUTO" || res.draft?.status === "COMPLETED") {
-        setShieldBoost(true);
-        window.setTimeout(() => setShieldBoost(false), 1600);
-        void loadWalletAndHealth(isDemoOfflineMode);
-      }
-    } catch (err) {
-      setAuraState("idle");
-      updateSession(targetSessionId, (prev) => ({
-        ...prev,
-        items: prev.items.map((item) =>
-          item.id === userItemId && item.kind === "user"
-            ? { ...item, deliveryStatus: "failed" }
-            : item
-        ),
-      }));
-      toast.error(
-        err instanceof Error ? err.message : "Không thể gửi yêu cầu"
-      );
-    } finally {
-      operation.current = false;
-      setIsSending(false);
-    }
-  };
-
-  const handleRetryMessage = (userItemId: string, text: string) => {
-    const retryIntentId = userItemId.replace(/^user-/, "");
-    void handleSend(text, undefined, undefined, retryIntentId);
-  };
-
-  const handleReceiptSelection = (
-    event: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
-    if (
-      !["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
-      file.size > MAX_RECEIPT_BYTES
-    ) {
-      toast.error("Dùng ảnh PNG, JPEG hoặc WebP tối đa 5 MB.");
-      return;
-    }
-    setReceipt(file);
-  };
-
-  const handleOpenConfirm = (draft: DraftObject) => {
-    if (isBusy || operation.current) return;
-    setActiveDraft(draft);
-    setPinModalOpen(true);
-  };
-
-  const handleConfirmSuccess = (res: ConfirmApiResponse) => {
-    setAuraState("verified");
-    setShieldBoost(true);
-    window.setTimeout(() => setShieldBoost(false), 1800);
-
-    setWalletState((prev) =>
-      prev ? { ...prev, balance: res.new_balance } : prev
-    );
-
-    updateSession(activeSession.id, (prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      lastAura: "verified",
-      items: prev.items.map((item) =>
-        item.kind === "draft" && item.draft.tx_id === res.tx_id
-          ? { ...item, draft: { ...item.draft, status: "COMPLETED" } }
-          : item
-      ),
-    }));
-
-    void loadWalletAndHealth(isDemoOfflineMode);
-  };
-
-  const handleCancelDraft = async (draft: DraftObject) => {
-    if (isBusy || operation.current) return;
-    operation.current = true;
-    setCancellingTxId(draft.tx_id);
-    try {
-      const res = isDemoOfflineMode
-        ? await cancelSandboxDraft(draft.tx_id)
-        : await cancelDraftTransaction(draft.tx_id);
-      updateSession(activeSession.id, (prev) => ({
-        ...prev,
-        updatedAt: new Date().toISOString(),
-        lastAura: "idle",
-        items: prev.items.map((item) =>
-          item.kind === "draft" && item.draft.tx_id === res.tx_id
-            ? { ...item, draft: { ...item.draft, status: "CANCELLED" } }
-            : item
-        ),
-      }));
-      setAuraState("idle");
-      toast.info("Đã hủy bản nháp giao dịch.");
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Không thể hủy giao dịch";
-      toast.error(msg);
-    } finally {
-      operation.current = false;
-      setCancellingTxId(null);
-    }
-  };
-
-  const handleClearReceipt = React.useCallback(() => setReceipt(null), []);
-  const handleRetryBackend = React.useCallback(
-    () => void loadWalletAndHealth(false),
-    [loadWalletAndHealth]
-  );
-  const handleOpenAccount = React.useCallback(
-    () => setAccountModalOpen(true),
-    []
-  );
-  const handleOpenMobileSidebar = React.useCallback(
-    () => setMobileSidebarOpen(true),
-    []
-  );
-  const handleViewAllTransactions = React.useCallback(
-    () => setActiveTab("transactions"),
-    []
-  );
-  const handleToggleRightVault = React.useCallback(() => {
-    if (window.innerWidth >= 1280) {
-      setShowRightVault((prev) => !prev);
-    } else {
-      setMobileVaultOpen((prev) => !prev);
-    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const handleToggleReducedEffects = React.useCallback((enabled: boolean) => {
-    setReducedEffects(enabled);
-    try {
-      window.localStorage.setItem(STORAGE_REDUCED_EFFECTS_KEY, String(enabled));
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
+  React.useEffect(() => { document.documentElement.classList.toggle("dark", dark); }, [dark]);
 
-  const handleResetDemo = async () => {
-    if (isBusy || operation.current) return;
-    operation.current = true;
-    setIsResetting(true);
+  const switchRole = React.useCallback((next: Role) => {
+    setRole(next); setSection("WORKSPACE");
+    refresh(next).catch(() => {});
+  }, [refresh]);
+
+  const handleReset = async () => {
+    setResetting(true);
     try {
-      const res = isDemoOfflineMode
-        ? resetSandboxDemo()
-        : await resetDemoAccount();
-      pending.current = null;
-      const nowIso = new Date().toISOString();
-      const freshSession: ChatSession = {
-        id: `chat-${crypto.randomUUID()}`,
-        title: "Cuộc trò chuyện mới",
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        items: [],
-        clarifyId: null,
-        lastAura: "idle",
-      };
-      setSessions([freshSession]);
-      setActiveSessionId(freshSession.id);
-      setComposerPreset((prev) => ({ key: prev.key + 1, text: "" }));
-      setReceipt(null);
-      setActiveDraft(null);
-      setPinModalOpen(false);
-      setAuraState("idle");
-      setLastGatekeeperLatencyMs(null);
-      await loadWalletAndHealth(isDemoOfflineMode);
-      toast.success(`Đã reset tài khoản Demo (${formatVnd(res.balance)})`);
+      const res = await enterpriseApi.resetDemo();
+      setXrayReqId(null); setFocusBatchId(null); setPrivacyTraceId(null); setOmnibarResult(null);
+      await refresh(role);
+      toast.success(res.message_vi || "Đã reset dữ liệu mẫu.");
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Reset tài khoản Demo thất bại";
-      toast.error(msg);
-    } finally {
-      operation.current = false;
-      setIsResetting(false);
-    }
+      toast.error(err instanceof Error ? err.message : "Reset thất bại.");
+    } finally { setResetting(false); }
   };
 
-  const handleToggleOfflineMode = React.useCallback((enabled: boolean) => {
-    setIsDemoOfflineMode(enabled);
-    if (enabled) {
-      setLastGatekeeperLatencyMs(null);
-    }
-    toast.info(
-      enabled
-        ? "Đã chuyển sang Chế độ Mô phỏng Demo (Sandbox nội bộ)."
-        : "Đã chuyển sang kết nối Live Backend."
-    );
-  }, []);
-
-  const handleEnableDemoOffline = React.useCallback(
-    () => handleToggleOfflineMode(true),
-    [handleToggleOfflineMode]
-  );
-  const handleDisableDemoOffline = React.useCallback(
-    () => handleToggleOfflineMode(false),
-    [handleToggleOfflineMode]
-  );
-
-  const handleQuickTransferContact = (contact: ContactView) => {
-    const alias = contact.aliases[0] ?? contact.full_name;
-    setActiveTab("chat");
-    setComposerPreset((prev) => ({
-      key: prev.key + 1,
-      text: `Chuyển 200k cho ${alias}`,
-    }));
-  };
-
-  const handleRunSecurityTest = (prompt: string) => {
-    setActiveTab("chat");
-    void handleSend(prompt);
-  };
-
-  const balance = walletState?.balance ?? null;
-  const dailyTransferred = walletState?.daily_transferred ?? 0;
-  const contacts = walletState?.contacts ?? [];
-  const recentTransactions = walletState?.recent_transactions ?? [];
+  const runScenario = React.useCallback(async (id: string) => {
+    setRunningScenario(id);
+    try {
+      const res = await enterpriseApi.triggerScenario(id);
+      setRole(res.target_role); setSection("WORKSPACE");
+      await refresh(res.target_role);
+      if (id === "kb3") toast.warning(res.message_vi); else toast.success(res.message_vi);
+      if ((id === "kb2" || id === "kb3") && res.focus_req_id) setXrayReqId(res.focus_req_id);
+      if (id === "kb4" && res.focus_batch_id) setFocusBatchId(res.focus_batch_id);
+      if (id === "kb5" && res.qa_result) { setOmnibarResult(res.qa_result); setOmnibarOpen(true); }
+      if (res.privacy_trace_id) setPrivacyTraceId(res.privacy_trace_id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Không thể chạy kịch bản.");
+    } finally { setRunningScenario(null); }
+  }, [refresh]);
 
   return (
-    <div className="obsidian-canvas relative flex h-[100dvh] w-full overflow-hidden">
-      {/* Seamless 3-Column Web Workspace */}
-      <div className="relative z-10 flex h-full min-h-0 w-full">
-        {/* Left Navigation & History Rail (Desktop) */}
-        <div className="hidden h-full w-[268px] shrink-0 border-r border-white/[0.07] lg:block">
-          <SidebarDock
-            activeTab={activeTab}
-            onSelectTab={setActiveTab}
-            sessions={sessions}
-            activeSessionId={activeSession.id}
-            onSelectSession={handleSelectSession}
-            onNewChat={handleNewChat}
-            onDeleteSession={handleDeleteSession}
-            onOpenAccount={handleOpenAccount}
-            contactsCount={contacts.length}
-            transactionsCount={recentTransactions.length}
-            auraState={auraState}
-            isDemoOfflineMode={isDemoOfflineMode}
-            backendReachable={backendReachable}
-          />
-        </div>
+    <div className="min-h-screen flex flex-col">
+      <div className="h-[3px] w-full vnpt-accent-bar sticky top-0 z-40" />
 
-        {/* Center Stage */}
-        <div className="flex min-w-0 flex-1 flex-col min-h-0">
-          {activeTab === "chat" && (
-            <AgentChat
-              session={activeSession}
-              balance={balance}
-              activeWallet={activeWallet}
-              auraState={auraState}
-              shieldBoost={shieldBoost}
-              reducedEffects={reducedEffects}
-              onConfirmHoverChange={setShieldBoost}
-              composerPreset={composerPreset}
-              receipt={receipt}
-              onReceiptSelect={handleReceiptSelection}
-              onClearReceipt={handleClearReceipt}
-              onSend={(text, file, opt) => void handleSend(text, file, opt)}
-              onRetryMessage={handleRetryMessage}
-              onOpenConfirm={handleOpenConfirm}
-              onCancelDraft={(d) => void handleCancelDraft(d)}
-              onResetDemo={() => void handleResetDemo()}
-              isBusy={isBusy}
-              isSending={isSending}
-              isResetting={isResetting}
-              cancellingTxId={cancellingTxId}
-              backendReachable={backendReachable}
-              isDemoOfflineMode={isDemoOfflineMode}
-              onRetryBackend={handleRetryBackend}
-              onEnableDemoOffline={handleEnableDemoOffline}
-              onDisableDemoOffline={handleDisableDemoOffline}
-              onOpenMobileSidebar={handleOpenMobileSidebar}
-              onToggleRightVault={handleToggleRightVault}
-              showRightVault={showRightVault}
-            />
-          )}
-
-          {activeTab === "contacts" && (
-            <ContactsView
-              contacts={contacts}
-              onQuickTransfer={handleQuickTransferContact}
-              onOpenMobileSidebar={handleOpenMobileSidebar}
-            />
-          )}
-
-          {activeTab === "wallets" && (
-            <WalletsView
-              balance={balance}
-              dailyTransferred={dailyTransferred}
-              activeWallet={activeWallet}
-              onWalletChange={setActiveWallet}
-              auraState={auraState}
-              onResetDemo={() => void handleResetDemo()}
-              isResetting={isResetting}
-              onOpenMobileSidebar={handleOpenMobileSidebar}
-            />
-          )}
-
-          {activeTab === "transactions" && (
-            <TransactionsView
-              transactions={recentTransactions}
-              dailyTransferred={dailyTransferred}
-              onOpenMobileSidebar={handleOpenMobileSidebar}
-            />
-          )}
-
-          {activeTab === "security" && (
-            <SecurityShieldView
-              auraState={auraState}
-              reducedEffects={reducedEffects}
-              onPreviewAura={setAuraState}
-              onRunSecurityTest={handleRunSecurityTest}
-              onOpenMobileSidebar={handleOpenMobileSidebar}
-            />
-          )}
-        </div>
-
-        {/* Right Smart Vault & Shield Rail (Desktop xl+) */}
-        {showRightVault && (
-          <div className="hidden h-full w-[332px] shrink-0 border-l border-white/[0.07] xl:block">
-            <RightVaultPanel
-              balance={balance}
-              dailyTransferred={dailyTransferred}
-              recentTransactions={recentTransactions}
-              activeWallet={activeWallet}
-              onWalletChange={setActiveWallet}
-              auraState={auraState}
-              gatekeeperLoaded={gatekeeperLoaded}
-              lastGatekeeperLatencyMs={lastGatekeeperLatencyMs}
-              isLoading={isLoadingBalance}
-              reducedEffects={reducedEffects}
-              onViewAllTransactions={handleViewAllTransactions}
-            />
+      <header className="sticky top-[3px] z-30 h-[60px] bg-white/95 dark:bg-[#111A2C]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <SafePayLogo size={34} />
+          <div className="leading-tight hidden sm:block">
+            <div className="text-sm font-bold text-vnpt-navy dark:text-white tracking-tight">SafePay <span className="text-vnpt-blue dark:text-vnpt-cyan">Enterprise</span></div>
+            <div className="text-[10px] font-medium text-slate-500">Kế thừa v0.2.1 · VNPT AI Hackathon</div>
           </div>
-        )}
+        </div>
+
+        <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700">
+          {([["REQUESTER", UserCircle2], ["CHECKER", ClipboardCheck], ["APPROVER", Briefcase]] as const).map(([key, Icon]) => {
+            const active = role === key && section === "WORKSPACE";
+            const badge = state?.badges[key] ?? 0;
+            return (
+              <button key={key} type="button" onClick={() => switchRole(key)} className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-ui ${active ? "bg-vnpt-blue text-white shadow-sm" : "text-slate-600 dark:text-slate-300 hover:text-vnpt-blue"}`}>
+                <Icon className="w-3.5 h-3.5" /><span className="hidden md:inline">{roleLabel(key)}</span>
+                {badge > 0 ? <span className={`tabular-nums px-1.5 rounded-full text-[10px] font-bold ${active ? "bg-white/25 text-white" : "bg-vnpt-ice text-vnpt-blue"}`}>{badge}</span> : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button type="button" onClick={() => setOmnibarOpen(true)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:border-vnpt-blue hover:text-vnpt-blue transition-ui">
+            <Search className="w-3.5 h-3.5" /><span className="hidden lg:inline">Hỏi CFO</span><kbd className="hidden xl:inline text-[10px] font-mono bg-slate-100 dark:bg-slate-800 px-1 rounded">Ctrl+K</kbd>
+          </button>
+          <button type="button" onClick={() => setPrivacyOpen(true)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:border-emerald-500 transition-ui">
+            <Lock className="w-3.5 h-3.5 text-emerald-600" /><span className="hidden lg:inline">Soi bảo mật</span>
+          </button>
+          <button type="button" onClick={() => setScenariosOpen(true)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-vnpt-ice text-vnpt-blue border border-blue-200 text-xs font-semibold hover:bg-blue-100 transition-ui">
+            <Sparkles className="w-3.5 h-3.5" /><span className="hidden sm:inline">Kịch bản Demo</span>
+          </button>
+          <button type="button" disabled={resetting} onClick={handleReset} title="Reset dữ liệu mẫu (<1s)" className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50">
+            <RotateCcw className={`w-3.5 h-3.5 ${resetting ? "animate-spin" : ""}`} />
+          </button>
+          <button type="button" onClick={() => setDark((d) => !d)} className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
+            {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      </header>
+
+      <div className="flex-1 flex min-h-0">
+        <aside className="hidden lg:flex flex-col w-60 shrink-0 bg-white dark:bg-[#111A2C] border-r border-slate-200 dark:border-slate-800 justify-between">
+          <nav className="p-3 space-y-1">
+            <div className="px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">Phân hệ nghiệp vụ</div>
+            {([["WORKSPACE", "Không gian làm việc", Activity], ["AUDIT", "Kiểm toán SHA-256", ShieldCheck], ["INTEGRATIONS", "Trạng thái tích hợp VNPT", Cpu]] as const).map(([key, label, Icon]) => {
+              const active = section === key;
+              return (
+                <button key={key} type="button" onClick={() => setSection(key)} className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-semibold relative transition-ui ${active ? "bg-vnpt-ice dark:bg-sky-950/40 text-vnpt-blue" : "text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50"}`}>
+                  {active ? <span className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r bg-vnpt-blue" /> : null}
+                  <Icon className="w-4 h-4 shrink-0" /> {label}
+                </button>
+              );
+            })}
+            <div className="pt-4 px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Doanh nghiệp mẫu</div>
+            <div className="mx-1.5 p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-[11px] space-y-1">
+              <div className="font-bold leading-snug">{state?.organization.name || "Đang tải..."}</div>
+              <div className="font-mono text-slate-500">MST: {state?.organization.tax_id || "—"}</div>
+            </div>
+          </nav>
+          <div className="p-3 m-3 rounded-lg bg-vnpt-tint dark:bg-slate-900 border border-blue-200 dark:border-slate-800 text-[11px] space-y-1">
+            <div className="font-bold text-vnpt-navy dark:text-sky-200">Kế thừa SafePay v0.2.1</div>
+            <div className="text-slate-600 dark:text-slate-400">Giữ nguyên lõi AI/ML (`orchestrator/`, `ml/gatekeeper/`) chờ TV1 nối VNPT API.</div>
+          </div>
+        </aside>
+
+        <main className="flex-1 p-4 sm:p-6 overflow-y-auto min-w-0">
+          {loading || !state ? (
+            <div className="panel-card rounded-xl p-12 text-center text-sm text-slate-500">Đang khởi tạo SafePay Enterprise...</div>
+          ) : section === "WORKSPACE" ? (
+            role === "REQUESTER" ? <RequesterView state={state} onRefresh={() => refresh("REQUESTER")} onOpenXRay={setXrayReqId} onRunScenario={runScenario} />
+            : role === "CHECKER" ? <CheckerView state={state} onRefresh={() => refresh("CHECKER")} onOpenXRay={setXrayReqId} onSwitchRole={switchRole} onRunScenario={runScenario} />
+            : <ApproverView state={state} focusBatchId={focusBatchId} onRefresh={() => refresh("APPROVER")} onOpenXRay={setXrayReqId} onRunScenario={runScenario} />
+          ) : section === "AUDIT" ? (
+            <AuditCenterView />
+          ) : (
+            <div className="space-y-5">
+              <div className="panel-card rounded-xl p-5 shadow-card">
+                <h1 className="text-xl font-bold">Trạng thái Tích hợp Hệ sinh thái VNPT & Điểm cắm AI (TV1)</h1>
+                <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">Minh bạch các Sandbox phi-AI đang chạy thật vs các mô-đun AI/ML kế thừa từ `momo-contest` chờ TV1 nối live.</p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {Object.entries(state.adapters).map(([key, status]) => {
+                  const meta = adapterStatusMeta(status);
+                  return (
+                    <div key={key} className="panel-card rounded-xl p-4 shadow-card flex items-center justify-between gap-3">
+                      <div><div className="text-sm font-bold">{ADAPTER_LABELS[key] || key}</div><div className="text-[11px] font-mono text-slate-500 mt-0.5">{status}</div></div>
+                      <Badge variant={meta.tone === "green" ? "green" : meta.tone === "blue" ? "blue" : "amber"}>{meta.label}</Badge>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </main>
       </div>
 
-      {/* Mobile Left Sidebar Drawer */}
-      <AnimatePresence>
-        {mobileSidebarOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-40 flex bg-black/65 backdrop-blur-sm lg:hidden"
-            onClick={() => setMobileSidebarOpen(false)}
-          >
-            <motion.div
-              initial={{ x: -300 }}
-              animate={{ x: 0 }}
-              exit={{ x: -300 }}
-              transition={{ type: "spring", stiffness: 360, damping: 30 }}
-              className="h-full w-[290px]"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <SidebarDock
-                activeTab={activeTab}
-                onSelectTab={setActiveTab}
-                sessions={sessions}
-                activeSessionId={activeSession.id}
-                onSelectSession={handleSelectSession}
-                onNewChat={handleNewChat}
-                onDeleteSession={handleDeleteSession}
-                onOpenAccount={() => setAccountModalOpen(true)}
-                contactsCount={contacts.length}
-                transactionsCount={recentTransactions.length}
-                auraState={auraState}
-                isDemoOfflineMode={isDemoOfflineMode}
-                backendReachable={backendReachable}
-                isMobileDrawer
-                onCloseMobile={() => setMobileSidebarOpen(false)}
-              />
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Tablet / Mobile Right Vault Slide-over Drawer (< xl) */}
-      <AnimatePresence>
-        {mobileVaultOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-sm xl:hidden"
-            onClick={() => setMobileVaultOpen(false)}
-          >
-            <motion.div
-              initial={{ x: 340 }}
-              animate={{ x: 0 }}
-              exit={{ x: 340 }}
-              transition={{ type: "spring", stiffness: 360, damping: 30 }}
-              className="h-full w-[332px] max-w-[92vw] border-l border-white/[0.08]"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <RightVaultPanel
-                balance={balance}
-                dailyTransferred={dailyTransferred}
-                recentTransactions={recentTransactions}
-                activeWallet={activeWallet}
-                onWalletChange={setActiveWallet}
-                auraState={auraState}
-                gatekeeperLoaded={gatekeeperLoaded}
-                isLoading={isLoadingBalance}
-                reducedEffects={reducedEffects}
-                onViewAllTransactions={() => {
-                  setActiveTab("transactions");
-                  setMobileVaultOpen(false);
-                }}
-              />
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Modals */}
-      <AuthPinModal
-        open={pinModalOpen}
-        onOpenChange={setPinModalOpen}
-        draft={activeDraft}
-        contacts={contacts}
-        onConfirmSuccess={handleConfirmSuccess}
-        onConfirmExecute={
-          isDemoOfflineMode
-            ? (txId, pinCode, saveAlias) =>
-                confirmSandboxDraft(txId, pinCode, saveAlias)
-            : undefined
-        }
-      />
-
-      <AccountModal
-        open={accountModalOpen}
-        onOpenChange={setAccountModalOpen}
-        balance={balance}
-        dailyTransferred={dailyTransferred}
-        isDemoOfflineMode={isDemoOfflineMode}
-        onToggleDemoOfflineMode={handleToggleOfflineMode}
-        reducedEffects={reducedEffects}
-        onToggleReducedEffects={handleToggleReducedEffects}
-        backendReachable={backendReachable}
-        onResetDemo={handleResetDemo}
-        isResetting={isResetting}
-      />
+      <DocumentXRayDrawer reqId={xrayReqId} onClose={() => setXrayReqId(null)} onChanged={() => refresh()} onOpenPrivacyTrace={(tid) => { setPrivacyTraceId(tid); setPrivacyOpen(true); }} />
+      <LivePrivacyDrawer open={privacyOpen} initialTraceId={privacyTraceId} onClose={() => setPrivacyOpen(false)} />
+      <OmnibarModal open={omnibarOpen} role={role} initialResult={omnibarResult} onClose={() => setOmnibarOpen(false)} onSwitchRole={switchRole} onOpenXRay={setXrayReqId} onOpenPrivacyTrace={(tid) => { setPrivacyTraceId(tid); setPrivacyOpen(true); }} />
+      <ScenarioLauncherModal open={scenariosOpen} scenarios={scenarios} runningId={runningScenario} onClose={() => setScenariosOpen(false)} onRun={runScenario} />
     </div>
   );
 }

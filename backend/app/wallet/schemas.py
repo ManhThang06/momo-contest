@@ -123,6 +123,8 @@ class ResetRequest(BaseModel):
 class ResetResponse(BaseModel):
     status: Literal["RESET_OK"] = "RESET_OK"
     balance: int
+    elapsed_ms: float | None = None
+    message_vi: str | None = None
 
 
 class HealthResponse(BaseModel):

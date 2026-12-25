@@ -298,3 +298,221 @@ def lookup_contact(conn: sqlite3.Connection, owner_id: str, query: str) -> dict:
     - Tuyệt đối KHÔNG trả account_number đầy đủ, full_name, SĐT, số dư.
     """
     return {"matches": lookup_contact_with_fuzzy(conn, owner_id, query)["matches"]}
+
+
+# ===========================================================================
+# SafePay Enterprise Extension: EnterprisePrivacyProxy & PrivacyTraceStore
+# Kế thừa trực tiếp PrivacyProxy (TTL 300s trong RAM), bổ sung mask
+# <TAX_ID_k>, <VENDOR_k>, <CONTRACT_k>, <EMP_k> + Fail-Closed + Trace Viewer.
+# ===========================================================================
+from datetime import datetime, timezone
+import json
+import threading
+from typing import Any
+import uuid
+
+from app.core.text_norm import strip_zero_width
+
+_ENT_PHONE_RE = re.compile(r"(?<!\d)(?:\+84|0)(?:3|5|7|8|9)\d{8}(?!\d)")
+_ENT_CCCD_RE = re.compile(r"(?<!\d)0\d{11}(?!\d)")
+_ENT_TAX_ID_RE = re.compile(r"(?<!\d)\d{10}(?:-\d{3})?(?!\d)")
+_ENT_BANK_ACCT_RE = re.compile(r"(?<!\d)\d{9,16}(?!\d)")
+_ENT_CONTRACT_RE = re.compile(r"\b(?:HD|HĐ|CONTRACT)[-_]?\d{4}[-_]?\d+\b", re.IGNORECASE)
+_ENT_BANK_LABEL_RE = re.compile(
+    r"((?:STK|Số tài khoản|So tai khoan|TK|Account)\s*[:#]?\s*)(\d{8,18})",
+    re.IGNORECASE,
+)
+
+
+class PrivacyLeakBlockedError(RuntimeError):
+    """Fail-closed exception raised when outbound payload still contains raw enterprise PII."""
+
+    def __init__(self, leaked_items: list[str]) -> None:
+        self.leaked_items = leaked_items
+        super().__init__(f"Fail-closed Privacy Guard blocked outbound payload ({len(leaked_items)} leak(s)).")
+
+
+class EnterprisePrivacyProxy(PrivacyProxy):
+    """Enterprise Zero-PII proxy extending inherited PrivacyProxy with trace store."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = DEFAULT_TTL_SECONDS,
+        trace_limit: int = 50,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        super().__init__(ttl_seconds=ttl_seconds, clock=clock)
+        self._trace_limit = trace_limit
+        self._trace_lock = threading.RLock()
+        self._traces: list[dict[str, Any]] = []
+
+    def clear_traces(self) -> None:
+        with self._trace_lock:
+            self._sessions.clear()
+            self._traces.clear()
+
+    def mask_enterprise_text(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        vendor_names: list[str] | None = None,
+        employee_names: list[str] | None = None,
+        contract_refs: list[str] | None = None,
+        known_accounts: list[str] | None = None,
+        known_tax_ids: list[str] | None = None,
+    ) -> tuple[str, dict[str, str], list[str]]:
+        sess = self._get_or_create_session(session_id)
+        out = strip_zero_width(text or "")
+        sensitive: list[str] = []
+        tokens_seen: dict[str, str] = {}
+
+        def _mint(kind: str, raw: str) -> str:
+            clean = raw.strip()
+            existing = sess.raw_to_token.get(clean)
+            if existing is not None:
+                tokens_seen[existing] = kind
+                return existing
+            sess.counters[kind] = sess.counters.get(kind, 0) + 1
+            tok = f"<{kind}_{sess.counters[kind]}>"
+            sess.raw_to_token[clean] = tok
+            sess.token_to_raw[tok] = clean
+            tokens_seen[tok] = kind
+            return tok
+
+        def _replace_exact(values: list[str] | None, kind: str) -> None:
+            nonlocal out
+            if not values:
+                return
+            for raw in sorted({v.strip() for v in values if v and v.strip()}, key=len, reverse=True):
+                if len(raw) < 3:
+                    continue
+                pat = re.compile(re.escape(raw), re.IGNORECASE)
+                if pat.search(out):
+                    tok = _mint(kind, raw)
+                    out = pat.sub(tok, out)
+                    sensitive.append(raw)
+
+        _replace_exact(vendor_names, "VENDOR")
+        _replace_exact(employee_names, "EMP")
+        _replace_exact(contract_refs, "CONTRACT")
+        _replace_exact(known_accounts, "ACCT")
+        _replace_exact(known_tax_ids, "TAX_ID")
+
+        out = _ENT_CONTRACT_RE.sub(lambda m: (sensitive.append(m.group(0)), _mint("CONTRACT", m.group(0)))[1], out)
+        out = _ENT_BANK_LABEL_RE.sub(
+            lambda m: (sensitive.append(m.group(2)), f"{m.group(1)}{_mint('ACCT', m.group(2))}")[1],
+            out,
+        )
+        out = _ENT_CCCD_RE.sub(lambda m: (sensitive.append(m.group(0)), _mint("CCCD", m.group(0)))[1], out)
+        out = _ENT_PHONE_RE.sub(lambda m: (sensitive.append(m.group(0)), _mint("PHONE", m.group(0)))[1], out)
+        out = _ENT_TAX_ID_RE.sub(lambda m: (sensitive.append(m.group(0)), _mint("TAX_ID", m.group(0)))[1], out)
+        out = _ENT_BANK_ACCT_RE.sub(lambda m: (sensitive.append(m.group(0)), _mint("ACCT", m.group(0)))[1], out)
+
+        return out, tokens_seen, list(dict.fromkeys(sensitive))
+
+    def assert_zero_pii_outbound(
+        self, masked_payload: Any, sensitive_values: list[str] | None = None
+    ) -> dict[str, Any]:
+        serialized = (
+            masked_payload if isinstance(masked_payload, str) else json.dumps(masked_payload, ensure_ascii=False)
+        )
+        leaked: list[str] = []
+        for val in sensitive_values or []:
+            if val and len(val) >= 4 and val.lower() in serialized.lower():
+                leaked.append(f"raw_entity_len_{len(val)}")
+        for label, pat in (
+            ("CCCD", _ENT_CCCD_RE),
+            ("PHONE", _ENT_PHONE_RE),
+            ("TAX_ID", _ENT_TAX_ID_RE),
+            ("ACCT", _ENT_BANK_ACCT_RE),
+        ):
+            if pat.search(serialized):
+                leaked.append(f"pattern_{label}")
+        if leaked:
+            raise PrivacyLeakBlockedError(sorted(set(leaked)))
+        return {"fail_closed_passed": True, "leaked_fields_count": 0}
+
+    def create_trace(
+        self,
+        *,
+        source_action: str,
+        raw_internal: dict[str, Any],
+        vendor_names: list[str] | None = None,
+        employee_names: list[str] | None = None,
+        contract_refs: list[str] | None = None,
+        known_accounts: list[str] | None = None,
+        known_tax_ids: list[str] | None = None,
+        note_hint: str | None = None,
+    ) -> dict[str, Any]:
+        session_id = f"ent_{uuid.uuid4().hex[:8]}"
+        trace_id = f"tr_{uuid.uuid4().hex[:10]}"
+        masked_obj: dict[str, Any] = {}
+        all_sensitive: list[str] = []
+        token_summary: dict[str, str] = {}
+
+        for key, val in raw_internal.items():
+            if val is None or isinstance(val, (bool, int, float)):
+                masked_obj[key] = val
+                continue
+            raw_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+            masked_str, toks, sens = self.mask_enterprise_text(
+                raw_str,
+                session_id=session_id,
+                vendor_names=vendor_names,
+                employee_names=employee_names,
+                contract_refs=contract_refs,
+                known_accounts=known_accounts,
+                known_tax_ids=known_tax_ids,
+            )
+            masked_obj[key] = masked_str
+            all_sensitive.extend(sens)
+            token_summary.update(toks)
+
+        check = self.assert_zero_pii_outbound(masked_obj, all_sensitive)
+        token_counts: dict[str, int] = {}
+        for kind in token_summary.values():
+            token_counts[kind] = token_counts.get(kind, 0) + 1
+
+        trace = {
+            "trace_id": trace_id,
+            "source_action": source_action,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "raw_internal": raw_internal,
+            "masked_outbound": masked_obj,
+            "tokens_masked": sorted(token_summary.keys()),
+            "token_counts": token_counts,
+            "leaked_fields_count": check["leaked_fields_count"],
+            "fail_closed_passed": check["fail_closed_passed"],
+            "ttl_seconds": int(self._ttl_seconds),
+            "destination_zone": "Zone C1 (Chờ TV1 nối VNPT LLM — dữ liệu đã ẩn danh trong RAM)",
+            "note_vi": note_hint
+            or "Toàn bộ định danh doanh nghiệp đã được thay bằng nhãn ẩn danh trong RAM trước khi gửi ra ngoài.",
+        }
+        with self._trace_lock:
+            self._traces.insert(0, trace)
+            if len(self._traces) > self._trace_limit:
+                self._traces = self._traces[: self._trace_limit]
+        return trace
+
+    def list_traces(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._trace_lock:
+            return [
+                {
+                    "trace_id": t["trace_id"],
+                    "source_action": t["source_action"],
+                    "created_at": t["created_at"],
+                    "token_counts": t["token_counts"],
+                    "tokens_masked_count": len(t["tokens_masked"]),
+                    "leaked_fields_count": t["leaked_fields_count"],
+                    "fail_closed_passed": t["fail_closed_passed"],
+                }
+                for t in self._traces[:limit]
+            ]
+
+    def get_trace(self, trace_id: str) -> dict[str, Any] | None:
+        with self._trace_lock:
+            for t in self._traces:
+                if t["trace_id"] == trace_id:
+                    return t
+            return None

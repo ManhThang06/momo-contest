@@ -1,214 +1,155 @@
-/** Browser client for the SafePay sandbox API. Render transaction details from draft objects. */
-export type DraftDbStatus =
-  | "DRAFT"
-  | "PENDING"
-  | "COMPLETED"
-  | "CANCELLED"
-  | "BLOCKED";
-export type SourceType = "CHAT_CONTACT" | "CHAT_RAW_ACCT" | "OCR_RECEIPT";
-export type DecisionType =
-  | "PASS_AUTO"
-  | "REQUIRE_HITL"
-  | "CLARIFY"
-  | "BLOCK_ANOMALY";
+/**
+ * SafePay Enterprise API client — evolved from inherited momo-contest demoService.ts.
+ * Uses relative `/api/*` paths by default so Next.js rewrite proxy handles backend routing cleanly.
+ */
+import type {
+  AuditLogRow,
+  AuditVerification,
+  BatchImpactPreview,
+  CopilotResponse,
+  DemoScenario,
+  PrivacyTraceDetail,
+  PrivacyTraceSummary,
+  Role,
+  WorkspaceState,
+  XRayPayload,
+} from "@/types/enterprise";
 
-export interface DraftObject {
-  tx_id: string;
-  recipient_name: string;
-  recipient_account: string;
-  bank_code: string;
-  amount: number;
-  note?: string | null;
-  source_type: SourceType;
-  suggested_alias?: string | null;
-  status: DraftDbStatus;
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") || "";
 
-export interface ClarifyOption {
-  label: string;
-  contact_id?: string | null;
-  amount?: number | null;
-}
-
-export interface ChatApiResponse {
-  reply_text?: string;
-  decision: DecisionType;
-  risk_score: number;
-  xai_reasons: string[];
-  draft: DraftObject | null;
-  new_balance?: number | null;
-  clarify_options?: {
-    kind: "CONTACT" | "CURRENCY_UNIT";
-    options: ClarifyOption[];
-  } | null;
-  gatekeeper_latency_ms?: number | null;
-}
-
-export interface ConfirmApiResponse {
-  status: "COMPLETED";
-  new_balance: number;
-  tx_id: string;
-  alias_saved?: string | null;
-}
-
-export interface ContactView {
-  contact_id: string;
-  full_name: string;
-  bank_code: string;
-  account_number: string;
-  aliases: string[];
-}
-
-export interface TransactionView {
-  tx_id: string;
-  recipient_name: string;
-  bank_code: string;
-  amount: number;
-  note?: string | null;
-  completed_at: string;
-}
-
-export interface WalletStateResponse {
-  balance: number;
-  daily_transferred: number;
-  contacts: ContactView[];
-  recent_transactions: TransactionView[];
-}
-
-export interface HealthResponse {
-  status: string;
-  gatekeeper_loaded: boolean;
-}
-
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") ||
-  "http://localhost:8000";
-
-export const DEMO_USER_ID = "u_demo";
-
-const TRANSIENT_GET_STATUSES = new Set([502, 503, 504]);
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-async function request<T>(path: string, payload?: object): Promise<T> {
-  const isGet = payload === undefined;
-  const maxAttempts = isGet ? 2 : 1;
-  let res: Response | null = null;
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      res = await fetch(`${API_BASE_URL}${path}`, {
-        cache: "no-store",
-        ...(payload && {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }),
-      });
-    } catch (cause) {
-      if (attempt < maxAttempts - 1) {
-        await delay(1200);
-        continue;
-      }
-      throw new Error(
-        "Không kết nối được ví demo. Hãy kiểm tra backend và thử lại.",
-        { cause }
-      );
-    }
-
-    if (
-      isGet &&
-      TRANSIENT_GET_STATUSES.has(res.status) &&
-      attempt < maxAttempts - 1
-    ) {
-      await delay(1200);
-      continue;
-    }
-    break;
+export function makeIntentId(prefix = "ent"): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
   }
+  return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+}
 
-  if (!res) {
-    throw new Error(
-      "Không kết nối được ví demo. Hãy kiểm tra backend và thử lại."
-    );
-  }
-
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, { ...init, cache: "no-store" });
   if (!res.ok) {
-    const data = await res.json().catch(() => null);
-    throw new Error(
-      data?.message || data?.error_code || `Yêu cầu thất bại (HTTP ${res.status})`
-    );
+    let msg = `Yêu cầu thất bại (HTTP ${res.status})`;
+    try {
+      const body = await res.json();
+      if (body?.detail) msg = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      else if (body?.message) msg = String(body.message);
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
   }
   return res.json() as Promise<T>;
 }
 
-export function sendChatMessage(
-  message: string,
-  intentId: string,
-  options?: {
-    imageBase64?: string;
-    conversationId?: string;
-    clarifyChoice?: {
-      ref_intent_id: string;
-      contact_id?: string;
-      amount?: number;
-    };
-  }
-) {
-  return request<ChatApiResponse>("/api/chat", {
-    user_id: DEMO_USER_ID,
-    intent_id: intentId,
-    message,
-    image_base64: options?.imageBase64,
-    conversation_id: options?.conversationId,
-    clarify_choice: options?.clarifyChoice,
-  });
-}
-
-export function confirmDraftTransaction(
-  txId: string,
-  pinCode: string,
-  saveAlias = false
-) {
-  return request<ConfirmApiResponse>(
-    `/api/drafts/${encodeURIComponent(txId)}/confirm`,
-    {
-      user_id: DEMO_USER_ID,
-      pin_code: pinCode,
-      save_alias: saveAlias,
+export const enterpriseApi = {
+  getWorkspaceState: (role: Role) => apiFetch<WorkspaceState>(`/api/workspace/state?role=${role}`),
+  getScenarios: () => apiFetch<{ scenarios: DemoScenario[] }>("/api/demo/scenarios"),
+  resetDemo: () =>
+    apiFetch<{ status: string; balance: number; elapsed_ms?: number; message_vi?: string }>(
+      "/api/demo/reset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: "u_demo" }),
+      }
+    ),
+  triggerScenario: (id: string) =>
+    apiFetch<{
+      scenario_id: string;
+      target_role: Role;
+      focus_req_id?: string;
+      focus_batch_id?: string;
+      privacy_trace_id?: string;
+      qa_result?: CopilotResponse;
+      audit_verify?: AuditVerification;
+      message_vi: string;
+    }>(`/api/demo/scenario/${id}`, { method: "POST" }),
+  uploadBatch: (formData: FormData) =>
+    apiFetch<{
+      count: number;
+      items: Array<{
+        req_id: string;
+        file_name: string;
+        recipient_name: string;
+        amount_requested: number;
+        amount_eligible: number;
+        policy_overage: number;
+        lane: "GREEN" | "AMBER" | "RED";
+        reasons_vi: string[];
+        privacy_trace_id: string;
+        extraction_status: string;
+      }>;
+      summary: {
+        total_requested: number;
+        total_eligible: number;
+        total_overage: number;
+        green_count: number;
+        amber_count: number;
+        red_count: number;
+      };
+    }>("/api/intake/upload-batch", { method: "POST", body: formData }),
+  getXRay: (reqId: string) => apiFetch<XRayPayload>(`/api/requests/${reqId}/xray`),
+  inlineEdit: (
+    reqId: string,
+    payload: {
+      reason: string;
+      recipient_name?: string;
+      recipient_account?: string;
+      bank_code?: string;
+      amount_requested?: number;
+      po_number?: string;
     }
-  );
-}
-
-export function cancelDraftTransaction(txId: string) {
-  return request<{ status: "CANCELLED"; tx_id: string }>(
-    `/api/drafts/${encodeURIComponent(txId)}/cancel`,
-    {
-      user_id: DEMO_USER_ID,
-    }
-  );
-}
-
-export function resetDemoAccount() {
-  return request<{ status: "RESET_OK"; balance: number }>("/api/demo/reset", {
-    user_id: DEMO_USER_ID,
-  });
-}
-
-export function getWalletState() {
-  return request<WalletStateResponse>(
-    `/api/wallet/state?user_id=${encodeURIComponent(DEMO_USER_ID)}`
-  );
-}
-
-export function getWalletBalance() {
-  return getWalletState();
-}
-
-export function getBackendHealth() {
-  return request<HealthResponse>("/health");
-}
+  ) =>
+    apiFetch<XRayPayload>(`/api/requests/${reqId}/inline-edit`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, actor_id: "emp_chk", actor_role: "CHECKER" }),
+    }),
+  decideRequest: (reqId: string, action: "VERIFY" | "CLARIFY" | "BLOCK" | "REJECT", reason = "") =>
+    apiFetch<{ req_id: string; status: string; action: string }>(`/api/requests/${reqId}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, actor_id: "emp_chk", actor_role: "CHECKER", reason }),
+    }),
+  createBatch: (title: string, reqIds: string[]) =>
+    apiFetch<{ batch_id: string; title: string; total_amount: number; item_count: number }>("/api/batches", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, req_ids: reqIds, created_by: "emp_chk" }),
+    }),
+  previewBatchImpact: (batchId: string, selectedReqIds: string[]) =>
+    apiFetch<BatchImpactPreview>(`/api/batches/${batchId}/preview-impact`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selected_req_ids: selectedReqIds }),
+    }),
+  signBatch: (
+    batchId: string,
+    payload: { pin: string; sign_intent_id: string; ekyc_confirmed: boolean; selected_req_ids: string[] }
+  ) =>
+    apiFetch<{
+      batch_id: string;
+      status: string;
+      total_amount: number;
+      ca_signature_ref: string;
+      ekyc_verified: boolean;
+      idempotent_replay: boolean;
+      message_vi: string;
+      ca_receipt?: { payload_digest_sha256: string; certificate_subject: string };
+    }>(`/api/batches/${batchId}/sign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, approver_id: "emp_cfo" }),
+    }),
+  askCopilot: (message: string, role: Role) =>
+    apiFetch<CopilotResponse>("/api/copilot/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message, role }),
+    }),
+  listPrivacyTraces: () => apiFetch<{ traces: PrivacyTraceSummary[] }>("/api/privacy/traces"),
+  getPrivacyTrace: (traceId: string) => apiFetch<PrivacyTraceDetail>(`/api/privacy/trace/${traceId}`),
+  getAuditLogs: (verify = false) =>
+    apiFetch<{ logs: AuditLogRow[]; verification: AuditVerification | null }>(
+      `/api/audit/logs?verify=${verify ? "true" : "false"}`
+    ),
+};
